@@ -87,48 +87,58 @@ class LimitadorUnidades extends Module
     private function enforceProductLimit($id_product, $qty)
     {
         $limit = $this->getProductLimit($id_product);
-        
+
         if ($limit > 0) {
+            // getCurrentCartQuantity ahora suma TODAS las combinaciones del producto
             $current_quantity = $this->getCurrentCartQuantity($id_product);
             $new_total = $current_quantity + $qty;
-            
-            // Si excede el límite, forzar la cantidad al límite y detener
+
+            // Si excede el límite, bloquear completamente
             if ($new_total > $limit || $current_quantity >= $limit) {
-                // Forzar la cantidad del carrito al límite
-                if ($this->context && $this->context->cart) {
-                    $this->context->cart->updateQty($limit, $id_product, 0);
-                }
-                
                 // Preparar mensaje de error
                 $message = str_replace('{limit}', $limit, Configuration::get('LIMITADOR_UNIDADES_MESSAGE'));
+
+                $units_in_cart = $current_quantity;
+                $remaining = max(0, $limit - $current_quantity);
+
                 $error_message = sprintf(
-                    $this->l('No se pueden agregar más unidades. %s'),
+                    $this->l('No se pueden agregar más unidades. Ya tienes %d unidades en el carrito. %s'),
+                    $units_in_cart,
                     $message
                 );
-                
+
+                if ($remaining > 0) {
+                    $error_message .= ' ' . sprintf($this->l('Solo puedes agregar %d unidades más.'), $remaining);
+                }
+
                 // Si es petición AJAX
-                if (Tools::getValue('ajax') || 
-                    isset($_SERVER['HTTP_X_REQUESTED_WITH']) && 
+                if (Tools::getValue('ajax') ||
+                    isset($_SERVER['HTTP_X_REQUESTED_WITH']) &&
                     $_SERVER['HTTP_X_REQUESTED_WITH'] == 'XMLHttpRequest') {
-                    
+
                     header('Content-Type: application/json');
                     die(json_encode(array(
                         'hasError' => true,
                         'errors' => array($error_message),
-                        'success' => false
+                        'success' => false,
+                        'limit_info' => array(
+                            'limit' => $limit,
+                            'current' => $units_in_cart,
+                            'remaining' => $remaining
+                        )
                     )));
                 }
-                
+
                 // Si es petición normal, redirigir con error
                 if (isset($_SERVER['HTTP_REFERER'])) {
                     $redirect_url = $_SERVER['HTTP_REFERER'];
                     $separator = (strpos($redirect_url, '?') !== false) ? '&' : '?';
                     $redirect_url .= $separator . 'limitador_error=' . urlencode($error_message);
-                    
+
                     header('Location: ' . $redirect_url);
                     exit;
                 }
-                
+
                 // Como último recurso, mostrar el error y parar
                 die($error_message);
             }
@@ -393,12 +403,52 @@ class LimitadorUnidades extends Module
             $products = $cart->getProducts();
             $cart_modified = false;
 
+            // Agrupar productos por id_product para sumar todas las combinaciones
+            $products_by_id = array();
             foreach ($products as $product) {
-                $limit = $this->getProductLimit($product['id_product']);
-                if ($limit > 0 && $product['cart_quantity'] > $limit) {
-                    // FORZAR la cantidad al límite SIEMPRE
-                    $cart->updateQty($limit, $product['id_product'], $product['id_product_attribute']);
-                    $cart_modified = true;
+                $id_product = $product['id_product'];
+                if (!isset($products_by_id[$id_product])) {
+                    $products_by_id[$id_product] = array(
+                        'total_quantity' => 0,
+                        'combinations' => array()
+                    );
+                }
+                $products_by_id[$id_product]['total_quantity'] += (int)$product['cart_quantity'];
+                $products_by_id[$id_product]['combinations'][] = $product;
+            }
+
+            // Verificar límites por producto (no por combinación)
+            foreach ($products_by_id as $id_product => $data) {
+                $limit = $this->getProductLimit($id_product);
+
+                if ($limit > 0 && $data['total_quantity'] > $limit) {
+                    // El total de TODAS las combinaciones excede el límite
+                    // Eliminar el exceso empezando por las últimas combinaciones agregadas
+                    $excess = $data['total_quantity'] - $limit;
+
+                    // Recorrer combinaciones en orden inverso (las más recientes primero)
+                    $combinations = array_reverse($data['combinations']);
+
+                    foreach ($combinations as $combination) {
+                        if ($excess <= 0) {
+                            break;
+                        }
+
+                        $current_qty = (int)$combination['cart_quantity'];
+
+                        if ($current_qty <= $excess) {
+                            // Eliminar completamente esta combinación
+                            $cart->updateQty(0, $id_product, $combination['id_product_attribute'], false, 'down');
+                            $excess -= $current_qty;
+                            $cart_modified = true;
+                        } else {
+                            // Reducir parcialmente esta combinación
+                            $new_qty = $current_qty - $excess;
+                            $cart->updateQty($new_qty, $id_product, $combination['id_product_attribute']);
+                            $excess = 0;
+                            $cart_modified = true;
+                        }
+                    }
                 }
             }
 
@@ -474,16 +524,20 @@ class LimitadorUnidades extends Module
                 return 0;
             }
 
+            // SUMAR TODAS LAS COMBINACIONES del mismo producto
+            $total_quantity = 0;
             $products = $this->context->cart->getProducts();
             foreach ($products as $product) {
                 if ($product['id_product'] == $id_product) {
-                    return (int)$product['cart_quantity'];
+                    // Sumar la cantidad de cada combinación
+                    $total_quantity += (int)$product['cart_quantity'];
                 }
             }
+            return $total_quantity;
         } catch (Exception $e) {
             // Si hay error, devolver 0
         }
-        
+
         return 0;
     }
 

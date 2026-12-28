@@ -1,10 +1,10 @@
 <?php
 /**
  * Módulo Limitador de Unidades para PrestaShop
- * Permite limitar las unidades de compra por productos simples
+ * Limita las unidades de cada producto que se pueden comprar en un mismo pedido.
+ * Las unidades de todas las combinaciones de un producto se suman.
  *
- * @author Josraso
- * @version 3.0.0
+ * @author josra
  * @license MIT
  */
 
@@ -12,128 +12,47 @@ if (!defined('_PS_VERSION_')) {
     exit;
 }
 
-class LimitadorUnidades extends Module
+require_once dirname(__FILE__) . '/classes/LimitadorunidadesUpdater.php';
+
+class Limitadorunidades extends Module
 {
+    const CONF_ACTIVE = 'LIMITADOR_UNIDADES_ACTIVE';
+    const CONF_MESSAGE = 'LIMITADOR_UNIDADES_MSG';
+    /** Clave del mensaje hasta la 3.0.0 (un solo idioma) */
+    const CONF_MESSAGE_OLD = 'LIMITADOR_UNIDADES_MESSAGE';
+    const DEFAULT_MESSAGE = 'No se venden más de {limit} unidades. Si quieres más, debes hacer varios pedidos.';
+
+    /** @var array|null línea del carrito que se está aumentando en esta petición */
+    protected $increasing;
+
+    /** @var bool evita comprobar dos veces la misma petición */
+    protected $requestChecked = false;
+
     public function __construct()
     {
         $this->name = 'limitadorunidades';
         $this->tab = 'administration';
-        $this->version = '3.0.0';
-        $this->author = 'Josraso';
+        $this->version = '3.1.0';
+        $this->author = 'josra';
         $this->need_instance = 0;
-        $this->ps_versions_compliancy = array('min' => '1.7', 'max' => _PS_VERSION_);
+        $this->ps_versions_compliancy = array('min' => '1.7.0.0', 'max' => _PS_VERSION_);
         $this->bootstrap = true;
 
         parent::__construct();
 
         $this->displayName = $this->l('Limitador de Unidades');
-        $this->description = $this->l('Limita las unidades de compra por productos simples en cada pedido individual');
-        $this->confirmUninstall = $this->l('¿Estás seguro de que quieres desinstalar este módulo?');
-
-        // INTERCEPTAR AQUÍ TODAS LAS ACCIONES DEL CARRITO
-        $this->interceptAllCartActions();
-
-        // Manejar AJAX si está presente
-        if (Tools::getValue('ajax') && Tools::getValue('action') == 'searchProducts') {
-            $this->ajaxProcessSearchProducts();
-        }
+        $this->description = $this->l('Limita las unidades de compra por producto en cada pedido individual');
+        $this->confirmUninstall = $this->l('¿Seguro que quieres desinstalar este módulo? Se borrarán los límites configurados.');
     }
 
-    private function interceptAllCartActions()
+    public function getUpdater()
     {
-        // Solo si el módulo está activo
-        if (!Configuration::get('LIMITADOR_UNIDADES_ACTIVE')) {
-            return;
-        }
-
-        // Verificar si es una acción de carrito
-        $is_cart_action = false;
-        $id_product = 0;
-        $qty = 0;
-
-        // Detectar diferentes formas de agregar al carrito
-        if (Tools::getValue('controller') == 'cart' || 
-            Tools::isSubmit('add') || 
-            Tools::getValue('add') || 
-            Tools::getValue('action') == 'update' ||
-            isset($_POST['submitCustomizedDatas']) ||
-            isset($_GET['add']) ||
-            isset($_POST['qty'])) {
-            
-            $is_cart_action = true;
-            
-            // Obtener ID del producto de diferentes fuentes
-            $id_product = (int)(
-                Tools::getValue('id_product') ?: 
-                Tools::getValue('add') ?: 
-                Tools::getValue('pid') ?:
-                0
-            );
-            
-            // Obtener cantidad de diferentes fuentes
-            $qty = (int)(
-                Tools::getValue('qty') ?: 
-                Tools::getValue('quantity') ?: 
-                1
-            );
-        }
-
-        // Si es una acción de carrito, validar límites
-        if ($is_cart_action && $id_product > 0) {
-            $this->enforceProductLimit($id_product, $qty);
-        }
+        return new LimitadorunidadesUpdater($this);
     }
 
-    private function enforceProductLimit($id_product, $qty)
-    {
-        $limit = $this->getProductLimit($id_product);
-        
-        if ($limit > 0) {
-            $current_quantity = $this->getCurrentCartQuantity($id_product);
-            $new_total = $current_quantity + $qty;
-            
-            // Si excede el límite, forzar la cantidad al límite y detener
-            if ($new_total > $limit || $current_quantity >= $limit) {
-                // Forzar la cantidad del carrito al límite
-                if ($this->context && $this->context->cart) {
-                    $this->context->cart->updateQty($limit, $id_product, 0);
-                }
-                
-                // Preparar mensaje de error
-                $message = str_replace('{limit}', $limit, Configuration::get('LIMITADOR_UNIDADES_MESSAGE'));
-                $error_message = sprintf(
-                    $this->l('No se pueden agregar más unidades. %s'),
-                    $message
-                );
-                
-                // Si es petición AJAX
-                if (Tools::getValue('ajax') || 
-                    isset($_SERVER['HTTP_X_REQUESTED_WITH']) && 
-                    $_SERVER['HTTP_X_REQUESTED_WITH'] == 'XMLHttpRequest') {
-                    
-                    header('Content-Type: application/json');
-                    die(json_encode(array(
-                        'hasError' => true,
-                        'errors' => array($error_message),
-                        'success' => false
-                    )));
-                }
-                
-                // Si es petición normal, redirigir con error
-                if (isset($_SERVER['HTTP_REFERER'])) {
-                    $redirect_url = $_SERVER['HTTP_REFERER'];
-                    $separator = (strpos($redirect_url, '?') !== false) ? '&' : '?';
-                    $redirect_url .= $separator . 'limitador_error=' . urlencode($error_message);
-                    
-                    header('Location: ' . $redirect_url);
-                    exit;
-                }
-                
-                // Como último recurso, mostrar el error y parar
-                die($error_message);
-            }
-        }
-    }
+    /* ------------------------------------------------------------------ */
+    /* Instalación                                                         */
+    /* ------------------------------------------------------------------ */
 
     public function install()
     {
@@ -142,26 +61,61 @@ class LimitadorUnidades extends Module
         }
 
         return parent::install()
-            && $this->registerHook('displayProductAdditionalInfo')
-            && $this->registerHook('displayHeader')
-            && $this->registerHook('displayBeforeBodyClosingTag')
-            && $this->registerHook('actionCartSave')
             && $this->createTables()
-            && $this->installConfiguration();
+            && Configuration::updateValue(self::CONF_ACTIVE, 1)
+            && $this->installMessage()
+            && $this->registerModuleHooks()
+            && $this->getUpdater()->registerHooks();
     }
 
     public function uninstall()
     {
-        return parent::uninstall()
-            && $this->deleteTables()
-            && $this->deleteConfiguration();
+        $this->getUpdater()->notifyUninstall();
+
+        $keys = array(
+            self::CONF_ACTIVE,
+            self::CONF_MESSAGE,
+            self::CONF_MESSAGE_OLD,
+            'LIMITADORUNIDADES_UPD_TS',
+            'LIMITADORUNIDADES_UPD_INFO',
+            'LIMITADORUNIDADES_UPD_SU',
+            'LIMITADORUNIDADES_UPD_LT',
+        );
+        foreach ($keys as $key) {
+            Configuration::deleteByName($key);
+        }
+
+        return $this->deleteTables() && parent::uninstall();
+    }
+
+    /** Hooks propios del módulo en esta versión de PrestaShop */
+    public function getModuleHooks()
+    {
+        return array(
+            'displayProductAdditionalInfo',
+            'actionFrontControllerSetMedia',
+            // Se ejecuta antes de que el carrito procese la petición, también por AJAX
+            version_compare(_PS_VERSION_, '1.7.7.0', '>=') ? 'actionFrontControllerInitAfter' : 'actionFrontControllerAfterInit',
+            'actionCartUpdateQuantityBefore',
+            'actionCartSave',
+        );
+    }
+
+    public function registerModuleHooks()
+    {
+        $ok = true;
+        foreach ($this->getModuleHooks() as $hook) {
+            if (!$this->isRegisteredInHook($hook)) {
+                $ok = $this->registerHook($hook) && $ok;
+            }
+        }
+
+        return $ok;
     }
 
     protected function createTables()
     {
-        $sql = array();
-
-        $sql[] = 'CREATE TABLE IF NOT EXISTS `' . _DB_PREFIX_ . 'limitador_unidades` (
+        return Db::getInstance()->execute('CREATE TABLE IF NOT EXISTS `' . _DB_PREFIX_ . 'limitador_unidades` (
             `id_limitador` int(11) NOT NULL AUTO_INCREMENT,
             `id_product` int(11) NOT NULL,
             `max_units` int(11) NOT NULL DEFAULT 0,
@@ -170,375 +124,540 @@ class LimitadorUnidades extends Module
             `date_upd` datetime NOT NULL,
             PRIMARY KEY (`id_limitador`),
             UNIQUE KEY `id_product` (`id_product`)
-        ) ENGINE=' . _MYSQL_ENGINE_ . ' DEFAULT CHARSET=utf8;';
-
-        foreach ($sql as $query) {
-            if (Db::getInstance()->execute($query) == false) {
-                return false;
-            }
-        }
-
-        return true;
+        ) ENGINE=' . _MYSQL_ENGINE_ . ' DEFAULT CHARSET=utf8;');
     }
 
     protected function deleteTables()
     {
-        $sql = 'DROP TABLE IF EXISTS `' . _DB_PREFIX_ . 'limitador_unidades`';
-        return Db::getInstance()->execute($sql);
+        return Db::getInstance()->execute('DROP TABLE IF EXISTS `' . _DB_PREFIX_ . 'limitador_unidades`');
     }
 
-    protected function installConfiguration()
+    /**
+     * Crea el mensaje en todos los idiomas. Si la tienda viene de la 3.0.0, conserva el que tenía.
+     */
+    public function installMessage()
     {
-        return Configuration::updateValue('LIMITADOR_UNIDADES_ACTIVE', 1)
-            && Configuration::updateValue('LIMITADOR_UNIDADES_MESSAGE', 'No se venden más de {limit} unidades. Si quieres más, debes hacer varios pedidos.');
+        $message = trim(stripslashes((string) Configuration::get(self::CONF_MESSAGE_OLD)));
+        if ($message === '') {
+            $message = self::DEFAULT_MESSAGE;
+        }
+        $values = array();
+        foreach (Language::getLanguages(false) as $lang) {
+            $current = (string) Configuration::get(self::CONF_MESSAGE, (int) $lang['id_lang']);
+            $values[(int) $lang['id_lang']] = $current !== '' ? $current : $message;
+        }
+
+        return Configuration::updateValue(self::CONF_MESSAGE, $values);
     }
 
-    protected function deleteConfiguration()
+    /* ------------------------------------------------------------------ */
+    /* Límites y unidades del carrito                                      */
+    /* ------------------------------------------------------------------ */
+
+    protected function isLimitActive()
     {
-        return Configuration::deleteByName('LIMITADOR_UNIDADES_ACTIVE')
-            && Configuration::deleteByName('LIMITADOR_UNIDADES_MESSAGE');
+        return (bool) Configuration::get(self::CONF_ACTIVE);
     }
 
-    public function getContent()
+    protected function getProductLimit($idProduct)
     {
-        $output = null;
-
-        if (Tools::isSubmit('submitLimitadorUnidadesConfig')) {
-            $this->_postValidation();
-            if (!count($this->_errors)) {
-                $this->_postProcess();
-                $output .= $this->displayConfirmation($this->l('Configuración actualizada'));
-            } else {
-                foreach ($this->_errors as $err) {
-                    $output .= $this->displayError($err);
-                }
-            }
-        }
-
-        if (Tools::isSubmit('submitAddProductLimit')) {
-            $this->_processAddProductLimit();
-            if (!count($this->_errors)) {
-                $output .= $this->displayConfirmation($this->l('Límite de producto agregado correctamente'));
-            } else {
-                foreach ($this->_errors as $err) {
-                    $output .= $this->displayError($err);
-                }
-            }
-        }
-
-        if (Tools::isSubmit('deleteProductLimit')) {
-            $this->_processDeleteProductLimit();
-            $output .= $this->displayConfirmation($this->l('Límite de producto eliminado'));
-        }
-
-        return $output . $this->_displayForm();
+        return (int) Db::getInstance()->getValue(
+            'SELECT `max_units` FROM `' . _DB_PREFIX_ . 'limitador_unidades`
+            WHERE `id_product` = ' . (int) $idProduct . ' AND `active` = 1'
+        );
     }
 
-    private function _postValidation()
+    /**
+     * Unidades del producto en el carrito, sumando todas sus combinaciones y personalizaciones.
+     * Los regalos de las reglas de carrito no cuentan: el cliente no los ha pedido.
+     */
+    protected function getCartUnits($idCart, $idProduct)
     {
-        if (Tools::isSubmit('submitLimitadorUnidadesConfig')) {
-            if (!Tools::getValue('LIMITADOR_UNIDADES_MESSAGE') || empty(Tools::getValue('LIMITADOR_UNIDADES_MESSAGE'))) {
-                $this->_errors[] = $this->l('El mensaje de límite es requerido');
-            }
+        if (!(int) $idCart) {
+            return 0;
         }
-    }
-
-    private function _postProcess()
-    {
-        if (Tools::isSubmit('submitLimitadorUnidadesConfig')) {
-            Configuration::updateValue('LIMITADOR_UNIDADES_ACTIVE', (int)Tools::getValue('LIMITADOR_UNIDADES_ACTIVE'));
-            Configuration::updateValue('LIMITADOR_UNIDADES_MESSAGE', pSQL(Tools::getValue('LIMITADOR_UNIDADES_MESSAGE')));
-        }
-    }
-
-    private function _processAddProductLimit()
-    {
-        $id_product = (int)Tools::getValue('id_product');
-        $max_units = (int)Tools::getValue('max_units');
-
-        if (!$id_product) {
-            $this->_errors[] = $this->l('Debe seleccionar un producto válido');
-            return;
-        }
-
-        if ($max_units <= 0) {
-            $this->_errors[] = $this->l('El límite de unidades debe ser mayor a 0');
-            return;
-        }
-
-        if (!Product::existsInDatabase($id_product, 'product')) {
-            $this->_errors[] = $this->l('El producto seleccionado no existe');
-            return;
-        }
-
-        $existing = Db::getInstance()->getRow('
-            SELECT id_limitador FROM ' . _DB_PREFIX_ . 'limitador_unidades 
-            WHERE id_product = ' . (int)$id_product
+        $db = Db::getInstance();
+        $units = (int) $db->getValue(
+            'SELECT SUM(`quantity`) FROM `' . _DB_PREFIX_ . 'cart_product`
+            WHERE `id_cart` = ' . (int) $idCart . ' AND `id_product` = ' . (int) $idProduct,
+            false
+        );
+        $gifts = (int) $db->getValue(
+            'SELECT COUNT(*) FROM `' . _DB_PREFIX_ . 'cart_cart_rule` ccr
+            INNER JOIN `' . _DB_PREFIX_ . 'cart_rule` cr ON cr.`id_cart_rule` = ccr.`id_cart_rule`
+            WHERE ccr.`id_cart` = ' . (int) $idCart . ' AND cr.`gift_product` = ' . (int) $idProduct,
+            false
         );
 
-        if ($existing) {
-            $result = Db::getInstance()->update('limitador_unidades', array(
-                'max_units' => (int)$max_units,
-                'active' => 1,
-                'date_upd' => date('Y-m-d H:i:s')
-            ), 'id_product = ' . (int)$id_product);
-        } else {
-            $result = Db::getInstance()->insert('limitador_unidades', array(
-                'id_product' => (int)$id_product,
-                'max_units' => (int)$max_units,
-                'active' => 1,
-                'date_add' => date('Y-m-d H:i:s'),
-                'date_upd' => date('Y-m-d H:i:s')
-            ));
+        return max(0, $units - $gifts);
+    }
+
+    /**
+     * Productos del carrito que pasan de su límite.
+     *
+     * @return array lista de array('id_product', 'limit', 'units')
+     */
+    protected function getExceededProducts($idCart)
+    {
+        $exceeded = array();
+        if (!(int) $idCart) {
+            return $exceeded;
+        }
+        $rows = Db::getInstance()->executeS(
+            'SELECT DISTINCT l.`id_product`, l.`max_units`
+            FROM `' . _DB_PREFIX_ . 'limitador_unidades` l
+            INNER JOIN `' . _DB_PREFIX_ . 'cart_product` cp ON cp.`id_product` = l.`id_product`
+            WHERE cp.`id_cart` = ' . (int) $idCart . ' AND l.`active` = 1 AND l.`max_units` > 0',
+            true,
+            false
+        );
+        foreach ($rows ? $rows : array() as $row) {
+            $units = $this->getCartUnits($idCart, $row['id_product']);
+            if ($units > (int) $row['max_units']) {
+                $exceeded[] = array(
+                    'id_product' => (int) $row['id_product'],
+                    'limit' => (int) $row['max_units'],
+                    'units' => $units,
+                );
+            }
         }
 
-        if (!$result) {
-            $this->_errors[] = $this->l('Error al guardar el límite del producto');
+        return $exceeded;
+    }
+
+    /** Mensaje configurado, en el idioma del cliente y con el límite puesto */
+    protected function getLimitMessage($limit)
+    {
+        $message = (string) Configuration::get(self::CONF_MESSAGE, (int) $this->context->language->id);
+        if ($message === '') {
+            $message = (string) Configuration::get(self::CONF_MESSAGE, (int) Configuration::get('PS_LANG_DEFAULT'));
+        }
+        if ($message === '') {
+            $message = self::DEFAULT_MESSAGE;
+        }
+
+        return str_replace('{limit}', (int) $limit, $message);
+    }
+
+    /** Los temas pintan los errores del carrito sin escapar: se quita cualquier etiqueta */
+    protected function plainText($text)
+    {
+        return str_replace(array('<', '>'), '', strip_tags((string) $text));
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Tienda: control del carrito                                         */
+    /* ------------------------------------------------------------------ */
+
+    /** PrestaShop 1.7.7 o superior */
+    public function hookActionFrontControllerInitAfter($params)
+    {
+        $this->checkCartRequest();
+    }
+
+    /** PrestaShop 1.7.5 y 1.7.6 */
+    public function hookActionFrontControllerAfterInit($params)
+    {
+        $this->checkCartRequest();
+    }
+
+    public function hookActionFrontControllerSetMedia($params)
+    {
+        // En las versiones sin los hooks anteriores se comprueba aquí
+        $this->checkCartRequest();
+
+        if ($this->isLimitActive() && method_exists($this->context->controller, 'registerJavascript')) {
+            $this->context->controller->registerJavascript(
+                'modules-limitadorunidades',
+                'modules/' . $this->name . '/views/js/front.js',
+                array('position' => 'bottom', 'priority' => 150)
+            );
         }
     }
 
-    private function _processDeleteProductLimit()
+    /**
+     * Antes de que PrestaShop añada nada: si se pasa del límite, se le da el error al
+     * controlador del carrito, que lo enseña como cualquier otro error suyo y no añade nada.
+     */
+    protected function checkCartRequest()
     {
-        $id_limitador = (int)Tools::getValue('id_limitador');
-        if ($id_limitador) {
-            Db::getInstance()->delete('limitador_unidades', 'id_limitador = ' . (int)$id_limitador);
+        if ($this->requestChecked || !$this->isLimitActive()) {
+            return;
+        }
+        $this->requestChecked = true;
+
+        $controller = $this->context->controller;
+        $page = isset($controller->php_self) ? $controller->php_self : '';
+        if ($page === 'order') {
+            $this->checkBeforePayment();
+        } elseif ($page === 'cart') {
+            $this->checkCartPage($controller);
         }
     }
 
-    private function _displayForm()
+    protected function checkCartPage($controller)
     {
-        $products_with_limits = $this->getProductsWithLimits();
-        
-        $this->context->smarty->assign(array(
-            'module_dir' => $this->_path,
-            'limitador_active' => Configuration::get('LIMITADOR_UNIDADES_ACTIVE'),
-            'limitador_message' => Configuration::get('LIMITADOR_UNIDADES_MESSAGE'),
-            'products_with_limits' => $products_with_limits,
-        ));
+        $idCart = $this->context->cart ? (int) $this->context->cart->id : 0;
 
-        return $this->display(__FILE__, 'views/templates/admin/configure.tpl');
+        if (Tools::getIsset('add') || Tools::getIsset('update')) {
+            $idProduct = (int) Tools::getValue('id_product');
+            $quantity = abs((int) Tools::getValue('qty', 1));
+            if (!$idProduct || !$quantity || Tools::getValue('op', 'up') === 'down') {
+                return;
+            }
+            $limit = $this->getProductLimit($idProduct);
+            if ($limit <= 0) {
+                return;
+            }
+            $units = $this->getCartUnits($idCart, $idProduct);
+            if ($units + $quantity <= $limit) {
+                return;
+            }
+            $message = $this->getLimitMessage($limit);
+            if ($units > 0) {
+                $message .= ' ' . sprintf($this->l('Ya tienes %d en el carrito.'), $units);
+            }
+            if ($units > 0 && $units < $limit) {
+                $message .= ' ' . sprintf($this->l('Puedes añadir %d más.'), $limit - $units);
+            }
+            $controller->errors[] = $this->plainText($message);
+
+            return;
+        }
+
+        // Al ver el carrito se explica qué producto se pasa. En las demás acciones no se
+        // añade el error, porque impediría quitar productos o poner un cupón.
+        if (Tools::getValue('ajax') || Tools::getIsset('delete')
+            || Tools::getIsset('addDiscount') || Tools::getIsset('deleteDiscount')) {
+            return;
+        }
+        foreach ($this->getExceededProducts($idCart) as $row) {
+            $controller->errors[] = $this->plainText(
+                Product::getProductName($row['id_product'], null, (int) $this->context->language->id) . ': '
+                . $this->getLimitMessage($row['limit']) . ' '
+                . sprintf($this->l('Tienes %d en el carrito: quita unidades para poder continuar.'), $row['units'])
+            );
+        }
     }
 
-    private function getProductsWithLimits()
+    /** Un carrito que se pasa del límite no llega al pago: vuelve al carrito, donde se explica */
+    protected function checkBeforePayment()
     {
-        $sql = 'SELECT l.*, pl.name as product_name, p.reference
-                FROM ' . _DB_PREFIX_ . 'limitador_unidades l
-                LEFT JOIN ' . _DB_PREFIX_ . 'product p ON l.id_product = p.id_product
-                LEFT JOIN ' . _DB_PREFIX_ . 'product_lang pl ON (l.id_product = pl.id_product AND pl.id_lang = ' . (int)$this->context->language->id . ')
-                ORDER BY l.date_add DESC';
-
-        return Db::getInstance()->executeS($sql);
+        if (Tools::getValue('ajax') || Tools::isSubmit('submitReorder') || !$this->context->cart) {
+            return;
+        }
+        if ($this->getExceededProducts((int) $this->context->cart->id)) {
+            Tools::redirect($this->context->link->getPageLink('cart', null, null, array('action' => 'show')));
+        }
     }
 
-    public function hookDisplayHeader($params)
+    /**
+     * Otras vías de añadir (repetir un pedido, módulos de compra rápida…) no pasan por el
+     * controlador del carrito. Se anota la línea que aumenta y, al guardarse, se recorta.
+     */
+    public function hookActionCartUpdateQuantityBefore($params)
     {
-        if (!Configuration::get('LIMITADOR_UNIDADES_ACTIVE')) {
-            return '';
+        $this->increasing = null;
+        if (defined('_PS_ADMIN_DIR_') || empty($params['product']) || !isset($params['operator'])
+            || $params['operator'] !== 'up' || (int) $params['quantity'] <= 0) {
+            return;
         }
-
-        // Mostrar error si viene de redirección
-        if (Tools::getValue('limitador_error')) {
-            $error_message = Tools::getValue('limitador_error');
-            
-            return '<script>
-                $(document).ready(function() {
-                    alert("¡LÍMITE ALCANZADO!\\n' . addslashes($error_message) . '");
-                    // Recargar la página para mostrar el estado correcto del carrito
-                    setTimeout(function() {
-                        window.location.reload();
-                    }, 1000);
-                });
-            </script>';
-        }
-
-        return '';
-    }
-
-    public function hookDisplayProductAdditionalInfo($params)
-    {
-        if (!Configuration::get('LIMITADOR_UNIDADES_ACTIVE')) {
-            return '';
-        }
-
-        $id_product = (int)$params['product']['id_product'];
-        $limit = $this->getProductLimit($id_product);
-        $current_quantity = $this->getCurrentCartQuantity($id_product);
-
-        if ($limit && $limit > 0) {
-            $message = str_replace('{limit}', $limit, Configuration::get('LIMITADOR_UNIDADES_MESSAGE'));
-            
-            $this->context->smarty->assign(array(
-                'limit_message' => $message,
-                'product_limit' => $limit,
-                'current_quantity' => $current_quantity,
-                'limit_reached' => ($current_quantity >= $limit),
-                'remaining_units' => max(0, $limit - $current_quantity),
-                'id_product' => $id_product
-            ));
-
-            return $this->display(__FILE__, 'views/templates/hook/product.tpl');
-        }
-
-        return '';
+        $this->increasing = array(
+            'id_product' => (int) $params['product']->id,
+            'id_product_attribute' => (int) $params['id_product_attribute'],
+            'id_customization' => (int) $params['id_customization'],
+            'id_address_delivery' => isset($params['id_address_delivery']) ? (int) $params['id_address_delivery'] : 0,
+            'quantity' => (int) $params['quantity'],
+        );
     }
 
     public function hookActionCartSave($params)
     {
-        if (!Configuration::get('LIMITADOR_UNIDADES_ACTIVE')) {
+        if (!$this->increasing || empty($params['cart']) || !(int) $params['cart']->id) {
             return;
         }
+        // Se vacía antes de tocar el carrito: al recortar, este hook se vuelve a ejecutar
+        $line = $this->increasing;
+        $this->increasing = null;
 
-        try {
-            $cart = $params['cart'];
-            $products = $cart->getProducts();
-            $cart_modified = false;
-
-            foreach ($products as $product) {
-                $limit = $this->getProductLimit($product['id_product']);
-                if ($limit > 0 && $product['cart_quantity'] > $limit) {
-                    // FORZAR la cantidad al límite SIEMPRE
-                    $cart->updateQty($limit, $product['id_product'], $product['id_product_attribute']);
-                    $cart_modified = true;
-                }
-            }
-
-            // Si se modificó, guardar inmediatamente
-            if ($cart_modified) {
-                $cart->save();
-            }
-        } catch (Exception $e) {
-            // Si hay error, no hacer nada para evitar romper la página
+        if (!$this->isLimitActive()) {
+            return;
         }
+        $limit = $this->getProductLimit($line['id_product']);
+        if ($limit <= 0) {
+            return;
+        }
+        $excess = $this->getCartUnits($params['cart']->id, $line['id_product']) - $limit;
+        if ($excess <= 0) {
+            return;
+        }
+        // Nunca se quita más de lo que se acaba de añadir
+        $params['cart']->updateQty(
+            min($excess, $line['quantity']),
+            $line['id_product'],
+            $line['id_product_attribute'],
+            $line['id_customization'],
+            'down',
+            $line['id_address_delivery']
+        );
     }
 
-    public function hookDisplayBeforeBodyClosingTag($params)
+    /* ------------------------------------------------------------------ */
+    /* Tienda: aviso en la ficha                                           */
+    /* ------------------------------------------------------------------ */
+
+    public function hookDisplayProductAdditionalInfo($params)
     {
-        if (!Configuration::get('LIMITADOR_UNIDADES_ACTIVE')) {
+        if (!$this->isLimitActive() || empty($params['product'])) {
             return '';
         }
-
-        // Solo JavaScript básico para deshabilitar visualmente
-        $current_product_id = 0;
-        $current_product_limit = 0;
-        $current_product_quantity = 0;
-        
-        try {
-            if ($this->context->controller instanceof ProductController) {
-                $current_product_id = (int)Tools::getValue('id_product');
-                $current_product_limit = $this->getProductLimit($current_product_id);
-                $current_product_quantity = $this->getCurrentCartQuantity($current_product_id);
-            }
-        } catch (Exception $e) {
-            // Si hay error, usar valores por defecto
+        $idProduct = (int) $params['product']['id_product'];
+        $limit = $this->getProductLimit($idProduct);
+        if ($limit <= 0) {
+            return '';
         }
+        $units = $this->getCartUnits($this->context->cart ? $this->context->cart->id : 0, $idProduct);
 
-        $limit_reached = ($current_product_quantity >= $current_product_limit && $current_product_limit > 0);
+        $this->context->smarty->assign(array(
+            'limitador_id_product' => $idProduct,
+            'limitador_limit' => $limit,
+            'limitador_units' => $units,
+            'limitador_remaining' => max(0, $limit - $units),
+            'limitador_message' => $this->getLimitMessage($limit),
+        ));
 
-        if ($limit_reached) {
-            return '<script>
-                $(document).ready(function() {
-                    console.log("Límite alcanzado para producto ' . $current_product_id . '");
-                    
-                    // Deshabilitar visualmente botones (solo visual)
-                    $("button, input[type=submit]").each(function() {
-                        var text = $(this).text().toLowerCase();
-                        if (text.indexOf("añadir") !== -1 || text.indexOf("agregar") !== -1 || text.indexOf("add") !== -1) {
-                            $(this).css({
-                                "opacity": "0.5",
-                                "cursor": "not-allowed"
-                            }).attr("title", "Límite alcanzado");
-                        }
-                    });
-                    
-                    // Mostrar mensaje permanente
-                    if (!$("#limitador-warning").length) {
-                        $(".product-add-to-cart, .add-to-cart").first().prepend(
-                            "<div id=\"limitador-warning\" style=\"background: #f8d7da; border: 2px solid #f5c6cb; color: #721c24; padding: 15px; margin: 15px 0; border-radius: 5px; font-weight: bold; text-align: center;\">" +
-                            "<i class=\"icon-warning\"></i> ¡LÍMITE ALCANZADO!<br>" +
-                            "Ya tienes el máximo permitido (' . $current_product_limit . ' unidades) de este producto.<br>" +
-                            "<small>Las peticiones adicionales serán automáticamente limitadas.</small>" +
-                            "</div>"
-                        );
-                    }
-                });
-            </script>';
-        }
-
-        return '';
+        return $this->display(__FILE__, 'views/templates/hook/product.tpl');
     }
 
-    private function getCurrentCartQuantity($id_product)
-    {
-        try {
-            if (!$this->context->cart) {
-                return 0;
-            }
+    /* ------------------------------------------------------------------ */
+    /* Back-office: actualizaciones                                        */
+    /* ------------------------------------------------------------------ */
 
-            $products = $this->context->cart->getProducts();
-            foreach ($products as $product) {
-                if ($product['id_product'] == $id_product) {
-                    return (int)$product['cart_quantity'];
-                }
-            }
-        } catch (Exception $e) {
-            // Si hay error, devolver 0
-        }
-        
-        return 0;
+    /** Aviso periódico al servidor de actualizaciones (solo en el back-office) */
+    public function hookActionAdminControllerSetMedia($params)
+    {
+        $this->getUpdater()->maybePing();
     }
 
-    private function getProductLimit($id_product)
+    /** PS 8.1+: la versión nueva aparece en Gestor de módulos > Actualizaciones */
+    public function hookActionListModules($params)
     {
-        try {
-            $result = Db::getInstance()->getRow('
-                SELECT max_units FROM ' . _DB_PREFIX_ . 'limitador_unidades 
-                WHERE id_product = ' . (int)$id_product . ' AND active = 1'
-            );
-
-            return $result ? (int)$result['max_units'] : 0;
-        } catch (Exception $e) {
-            return 0;
-        }
+        return $this->getUpdater()->getNativeModuleList();
     }
 
-    public function ajaxProcessSearchProducts()
+    /* ------------------------------------------------------------------ */
+    /* Back-office: configuración                                          */
+    /* ------------------------------------------------------------------ */
+
+    /** URL completa de la configuración: en PS 8/9 las relativas dan 404 y en 9 cambia la ruta */
+    protected function getModuleUrl(array $extra = array())
     {
-        header('Content-Type: application/json');
-        
-        $query = Tools::getValue('q');
+        if (version_compare(_PS_VERSION_, '9.0.0', '>=')) {
+            return $this->context->link->getAdminLink('AdminModules', true, array(
+                'route' => 'admin_module_configure_action',
+                'module_name' => $this->name,
+            ) + $extra);
+        }
+        $query = array(
+            'controller' => 'AdminModules',
+            'configure' => $this->name,
+            'token' => Tools::getAdminTokenLite('AdminModules'),
+        ) + $extra;
+
+        return Tools::getShopDomainSsl(true) . __PS_BASE_URI__ . basename(_PS_ADMIN_DIR_)
+            . '/index.php?' . http_build_query($query, '', '&');
+    }
+
+    public function getContent()
+    {
+        if (Tools::getValue('limitador_search') !== false) {
+            $this->ajaxSearch();
+        }
+
+        $updater = $this->getUpdater();
+        $output = $updater->processRequest();
+        // Por si los archivos se subieron por FTP sin reinstalar
+        $this->registerModuleHooks();
+        if ((string) Configuration::get(self::CONF_MESSAGE, (int) Configuration::get('PS_LANG_DEFAULT')) === '') {
+            $this->installMessage();
+        }
+
+        if (Tools::isSubmit('submitLimitadorUnidadesConfig')) {
+            $output .= $this->processConfig();
+        } elseif (Tools::isSubmit('submitAddProductLimit')) {
+            $output .= $this->processAddLimit();
+        } elseif (Tools::isSubmit('submitDeleteProductLimit')) {
+            $output .= $this->processDeleteLimit();
+        }
+
+        $forms = $this->renderConfigForm() . $this->renderLimits();
+        $info = $updater->getInfo();
+        $panel = $updater->renderPanel();
+
+        return !empty($info['update_available'])
+            ? $output . $panel . $forms
+            : $output . $forms . $panel;
+    }
+
+    protected function processConfig()
+    {
+        $default = (int) Configuration::get('PS_LANG_DEFAULT');
+        $defaultMessage = trim((string) Tools::getValue(self::CONF_MESSAGE . '_' . $default));
+        if ($defaultMessage === '') {
+            return $this->displayError($this->l('No se ha guardado: el mensaje está vacío en el idioma principal de la tienda.'));
+        }
+        $values = array();
+        foreach (Language::getLanguages(false) as $lang) {
+            $message = trim((string) Tools::getValue(self::CONF_MESSAGE . '_' . (int) $lang['id_lang']));
+            $values[(int) $lang['id_lang']] = $message !== '' ? $message : $defaultMessage;
+        }
+        Configuration::updateValue(self::CONF_ACTIVE, (int) Tools::getValue(self::CONF_ACTIVE));
+        Configuration::updateValue(self::CONF_MESSAGE, $values);
+
+        return $this->displayConfirmation($this->l('Configuración guardada.'));
+    }
+
+    protected function processAddLimit()
+    {
+        $idProduct = (int) Tools::getValue('limitador_product');
+        $units = (int) Tools::getValue('limitador_max');
+
+        if (!$idProduct) {
+            return $this->displayError($this->l('No se ha guardado: elige un producto de la lista del buscador.'));
+        }
+        if ($units <= 0) {
+            return $this->displayError($this->l('No se ha guardado: el límite debe ser de 1 unidad o más.'));
+        }
+        if (!Validate::isLoadedObject(new Product($idProduct))) {
+            return $this->displayError(sprintf($this->l('No se ha guardado: el producto %d ya no existe.'), $idProduct));
+        }
+
+        $now = date('Y-m-d H:i:s');
+        $ok = Db::getInstance()->execute(
+            'INSERT INTO `' . _DB_PREFIX_ . 'limitador_unidades` (`id_product`, `max_units`, `active`, `date_add`, `date_upd`)
+            VALUES (' . $idProduct . ', ' . $units . ', 1, \'' . pSQL($now) . '\', \'' . pSQL($now) . '\')
+            ON DUPLICATE KEY UPDATE `max_units` = ' . $units . ', `active` = 1, `date_upd` = \'' . pSQL($now) . '\''
+        );
+        if (!$ok) {
+            return $this->displayError($this->l('No se ha guardado el límite. Error de la base de datos:') . ' ' . Tools::safeOutput(Db::getInstance()->getMsgError()));
+        }
+
+        return $this->displayConfirmation($this->l('Límite guardado.'));
+    }
+
+    protected function processDeleteLimit()
+    {
+        $id = (int) Tools::getValue('submitDeleteProductLimit');
+        if (!$id || !Db::getInstance()->delete('limitador_unidades', '`id_limitador` = ' . $id)) {
+            return $this->displayError($this->l('No se ha podido quitar el límite. Error de la base de datos:') . ' ' . Tools::safeOutput(Db::getInstance()->getMsgError()));
+        }
+
+        return $this->displayConfirmation($this->l('Límite quitado.'));
+    }
+
+    /** Buscador de productos de la configuración. Solo se llega aquí con sesión de empleado. */
+    protected function ajaxSearch()
+    {
+        $query = trim((string) Tools::getValue('limitador_search'));
         $products = array();
-
-        if (strlen($query) >= 2) {
-            $sql = 'SELECT p.id_product, pl.name, p.reference
-                    FROM ' . _DB_PREFIX_ . 'product p
-                    LEFT JOIN ' . _DB_PREFIX_ . 'product_lang pl ON (p.id_product = pl.id_product AND pl.id_lang = ' . (int)Context::getContext()->language->id . ')
-                    WHERE p.active = 1 AND (
-                        pl.name LIKE "%' . pSQL($query) . '%"
-                        OR p.reference LIKE "%' . pSQL($query) . '%"
-                        OR p.id_product = ' . (int)$query . '
-                    )
-                    ORDER BY pl.name
-                    LIMIT 20';
-
-            $results = Db::getInstance()->executeS($sql);
-            
-            if ($results) {
-                foreach ($results as $result) {
-                    $text = $result['name'];
-                    if ($result['reference']) {
-                        $text .= ' (Ref: ' . $result['reference'] . ')';
-                    }
-                    $text .= ' [ID: ' . $result['id_product'] . ']';
-                    
-                    $products[] = array(
-                        'id' => $result['id_product'],
-                        'text' => $text
-                    );
-                }
+        if (Tools::strlen($query) >= 2 || (int) $query > 0) {
+            $like = '%' . pSQL($query) . '%';
+            $rows = Db::getInstance()->executeS(
+                'SELECT p.`id_product`, pl.`name`, p.`reference`
+                FROM `' . _DB_PREFIX_ . 'product` p
+                INNER JOIN `' . _DB_PREFIX_ . 'product_lang` pl ON pl.`id_product` = p.`id_product`
+                    AND pl.`id_lang` = ' . (int) $this->context->language->id . '
+                    AND pl.`id_shop` = ' . (int) $this->context->shop->id . '
+                WHERE pl.`name` LIKE \'' . $like . '\' OR p.`reference` LIKE \'' . $like . '\'
+                    OR p.`id_product` = ' . (int) $query . '
+                ORDER BY pl.`name` LIMIT 20'
+            );
+            foreach ($rows ? $rows : array() as $row) {
+                $products[] = array(
+                    'id' => (int) $row['id_product'],
+                    'text' => $row['name'] . ($row['reference'] !== '' && $row['reference'] !== null ? ' (Ref: ' . $row['reference'] . ')' : '')
+                        . ' [ID: ' . (int) $row['id_product'] . ']',
+                );
             }
         }
 
-        echo json_encode($products);
-        exit;
+        while (ob_get_level() > 0) {
+            ob_end_clean();
+        }
+        header('Content-Type: application/json; charset=utf-8');
+        die(json_encode($products));
+    }
+
+    protected function renderConfigForm()
+    {
+        $values = array(self::CONF_ACTIVE => (int) Configuration::get(self::CONF_ACTIVE));
+        foreach (Language::getLanguages(false) as $lang) {
+            $values[self::CONF_MESSAGE][(int) $lang['id_lang']] = (string) Configuration::get(self::CONF_MESSAGE, (int) $lang['id_lang']);
+        }
+
+        $form = array('form' => array(
+            'legend' => array('title' => $this->l('Configuración general'), 'icon' => 'icon-cogs'),
+            'input' => array(
+                array(
+                    'type' => 'switch',
+                    'label' => $this->l('Aplicar los límites'),
+                    'name' => self::CONF_ACTIVE,
+                    'is_bool' => true,
+                    'values' => array(
+                        array('id' => 'limitador_on', 'value' => 1, 'label' => $this->l('Sí')),
+                        array('id' => 'limitador_off', 'value' => 0, 'label' => $this->l('No')),
+                    ),
+                ),
+                array(
+                    'type' => 'text',
+                    'lang' => true,
+                    'required' => true,
+                    'col' => 9,
+                    'label' => $this->l('Mensaje de límite'),
+                    'name' => self::CONF_MESSAGE,
+                    'desc' => $this->l('Escribe {limit} donde quieras que salga el número de unidades.'),
+                ),
+            ),
+            'submit' => array('title' => $this->l('Guardar'), 'name' => 'submitLimitadorUnidadesConfig'),
+        ));
+
+        $helper = new HelperForm();
+        $helper->module = $this;
+        $helper->name_controller = $this->name;
+        $helper->show_toolbar = false;
+        $helper->currentIndex = $this->getModuleUrl();
+        // La URL ya lleva su token
+        $helper->token = '';
+        $helper->submit_action = 'submitLimitadorUnidadesConfig';
+        $helper->default_form_language = (int) $this->context->language->id;
+        $helper->allow_employee_form_lang = (int) Configuration::get('PS_BO_ALLOW_EMPLOYEE_FORM_LANG');
+        $helper->tpl_vars = array(
+            'fields_value' => $values,
+            'languages' => $this->context->controller->getLanguages(),
+            'id_language' => (int) $this->context->language->id,
+        );
+
+        return $helper->generateForm(array($form));
+    }
+
+    protected function renderLimits()
+    {
+        $limits = Db::getInstance()->executeS(
+            'SELECT l.`id_limitador`, l.`id_product`, l.`max_units`, l.`active`, pl.`name`, p.`reference`
+            FROM `' . _DB_PREFIX_ . 'limitador_unidades` l
+            LEFT JOIN `' . _DB_PREFIX_ . 'product` p ON p.`id_product` = l.`id_product`
+            LEFT JOIN `' . _DB_PREFIX_ . 'product_lang` pl ON pl.`id_product` = l.`id_product`
+                AND pl.`id_lang` = ' . (int) $this->context->language->id . '
+                AND pl.`id_shop` = ' . (int) $this->context->shop->id . '
+            ORDER BY l.`date_add` DESC, l.`id_limitador` DESC'
+        );
+
+        $this->context->smarty->assign(array(
+            'limitador_url' => $this->getModuleUrl(),
+            'limitador_js' => $this->_path . 'views/js/admin.js?v=' . $this->version,
+            'limitador_limits' => $limits ? $limits : array(),
+        ));
+
+        return $this->display(__FILE__, 'views/templates/admin/configure.tpl');
     }
 }
